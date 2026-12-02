@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Http;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
+using OpenFeature;
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
 using mytravels.contract.Dtos;
@@ -12,10 +13,12 @@ namespace mytravels.mcp.Tools;
 public class PointOfInterestMcpTools
 {
     private readonly IPointOfInterestService _service;
+    private readonly FeatureClient _featureClient;
 
-    public PointOfInterestMcpTools(IPointOfInterestService service)
+    public PointOfInterestMcpTools(IPointOfInterestService service, FeatureClient featureClient)
     {
         _service = service ?? throw new ArgumentNullException(nameof(service));
+        _featureClient = featureClient ?? throw new ArgumentNullException(nameof(featureClient));
     }
 
     [McpServerTool(Name = "search_pointofinterest")]
@@ -29,9 +32,13 @@ public class PointOfInterestMcpTools
             throw new McpException($"Search term is required.");
         }
 
+        // Same flag as api's /search, so both follow enable-vector-search. RewriteTerm stays off: the caller is already an LLM.
+        bool vectorSearchEnabled = await _featureClient.GetBooleanValueAsync("enable-vector-search", false, cancellationToken: cancellationToken);
+
         SolrSearchQuery query = new()
         {
-            Term = term
+            Term = term,
+            VectorSearch = vectorSearchEnabled
         };
 
         var response = await _service.SearchAsync(query, cancellationToken);

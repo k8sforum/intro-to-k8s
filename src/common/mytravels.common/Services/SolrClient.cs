@@ -28,7 +28,9 @@ namespace mytravels.common.Services
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _policy = Policy
                 .Handle<FlurlHttpTimeoutException>()
-                .Or<FlurlHttpException>()
+                // A cancelled call surfaces as a FlurlHttpException wrapping an OperationCanceledException.
+                // Retrying it cannot succeed: the token is already cancelled.
+                .Or<FlurlHttpException>(ex => ex.InnerException is not OperationCanceledException)
                 .WaitAndRetryAsync(
                     retryCount: _maxRetryAttempts,
                     sleepDurationProvider: i => TimeSpan.FromSeconds(Math.Pow(2, i)),
@@ -46,19 +48,24 @@ namespace mytravels.common.Services
 
         public SolrConfig Config => _config;
 
-        /// <summary>Runs a query against the /select handler. Parameters may repeat a name (fq, for example).</summary>
+        /// <summary>
+        /// Runs a query against the /select handler. Parameters may repeat a name (fq, for example).
+        /// Sent as a form-encoded POST rather than a GET: a vector query carries a 1024-float query vector per
+        /// clause, which is more than a servlet container's URL and header limit allows on a GET line.
+        /// </summary>
         public async Task<JObject> SelectAsync(IEnumerable<KeyValuePair<string, string>> parameters, CancellationToken cancellationToken)
         {
+            List<KeyValuePair<string, string>> form = parameters.ToList();
+
             return await _policy.ExecuteAsync(async () =>
             {
-                Url url = CollectionUrl().AppendPathSegment("select");
-                foreach (KeyValuePair<string, string> parameter in parameters)
-                {
-                    url = url.AppendQueryParam(parameter.Key, parameter.Value);
-                }
+                // A fresh content object per attempt: HttpContent cannot be sent twice.
+                using var content = new FormUrlEncodedContent(form);
 
-                string response = await url.WithTimeout(Timeout)
-                                           .GetStringAsync(cancellationToken: cancellationToken);
+                string response = await (await CollectionUrl().AppendPathSegment("select")
+                                                              .WithTimeout(Timeout)
+                                                              .PostAsync(content, cancellationToken: cancellationToken))
+                                                              .GetStringAsync();
                 return ParseWithoutDateConversion(response);
             });
         }
@@ -95,6 +102,23 @@ namespace mytravels.common.Services
             JObject json = JObject.Parse(response);
             return json["fields"]?
                        .Select(field => field["name"]?.ToString())
+                       .Where(name => !string.IsNullOrEmpty(name))
+                       .ToHashSet()
+                   ?? new HashSet<string>();
+        }
+
+        /// <summary>Returns the names of every field type defined on the collection.</summary>
+        public async Task<HashSet<string>> GetSchemaFieldTypeNamesAsync(CancellationToken cancellationToken)
+        {
+            // Un-retried for the same reason as GetSchemaFieldNamesAsync: the schema initializer owns the backoff.
+            string response = await CollectionUrl().AppendPathSegment("schema")
+                                                   .AppendPathSegment("fieldtypes")
+                                                   .WithTimeout(Timeout)
+                                                   .GetStringAsync(cancellationToken: cancellationToken);
+
+            JObject json = JObject.Parse(response);
+            return json["fieldTypes"]?
+                       .Select(type => type["name"]?.ToString())
                        .Where(name => !string.IsNullOrEmpty(name))
                        .ToHashSet()
                    ?? new HashSet<string>();

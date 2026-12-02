@@ -58,6 +58,20 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+#Embeddings - https://github.com/huggingface/text-embeddings-inference
+  # Serves BAAI/bge-m3 (1024-dim dense vectors) for vector search. The first start downloads the model (about 2.3 GB)
+  # into the embeddings-cache volume, so it is slow to become ready; wait for /health to answer before indexing.
+  # EMBEDDINGS_IMAGE picks the build for the host: cpu-arm64-1.9 on Apple silicon, cpu-1.9 on amd64.
+  embeddings:
+    image: ${EMBEDDINGS_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:cpu-1.9}
+    container_name: mytravels-embeddings
+    # max-batch-tokens 2048 caps warm-up memory: the default (16384) runs a full-length warm-up batch that OOM-kills the container on a ~12 GB Docker VM. App inputs are short and longer ones are truncated.
+    command: ["--model-id", "BAAI/bge-m3", "--max-batch-tokens", "2048"]
+    ports:
+      - "8082:80"    # the app runs from source in this stage and reaches it on localhost:8082
+    volumes:
+      - embeddings-cache:/data
+
 #DBs
   # https://github.com/felipewom/docker-compose-postgres
   postgres:
@@ -249,6 +263,8 @@ services:
             Feature.objects.get_or_create(project=project, name=name, defaults={'default_enabled': True})
         # off by default, gates the LLM search term rewrite in api
         Feature.objects.get_or_create(project=project, name='enable-nlp-search', defaults={'default_enabled': False})
+        # off by default, switches api and mcp search to BGE-M3 vector similarity
+        Feature.objects.get_or_create(project=project, name='enable-vector-search', defaults={'default_enabled': False})
 
         print(f'FLAGSMITH_SERVER_SIDE_ENVIRONMENT_KEY={server_key.key}')
         print(f'VITE_FLAGSMITH_ENVIRONMENT_ID={env.api_key}')
@@ -285,4 +301,6 @@ volumes:
   seaweedfs-data:
     driver: local
   solr-data:
+    driver: local
+  embeddings-cache:
     driver: local

@@ -61,6 +61,20 @@ services:
       retries: 5
 #DBs
   # https://github.com/felipewom/docker-compose-postgres
+#Embeddings - https://github.com/huggingface/text-embeddings-inference
+  # Serves BAAI/bge-m3 for vector search. A cold start downloads the model (about 2.3 GB) into the
+  # embeddings-cache volume, so wait for it to answer before uploading photos. EMBEDDINGS_IMAGE picks
+  # the build for the host: cpu-arm64-1.9 on Apple silicon, cpu-1.9 on amd64.
+  embeddings:
+    image: ${EMBEDDINGS_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:cpu-1.9}
+    container_name: mytravels-embeddings
+    # max-batch-tokens 2048 caps warm-up memory: the default (16384) runs a full-length warm-up batch that OOM-kills the container on a ~12 GB Docker VM. App inputs are short and longer ones are truncated.
+    command: ["--model-id", "BAAI/bge-m3", "--max-batch-tokens", "2048"]
+    ports:
+      - "8082:80"
+    volumes:
+      - embeddings-cache:/data
+
   postgres:
     image: postgres:17.6-alpine
     container_name: mytravels-postgres
@@ -244,6 +258,8 @@ services:
             Feature.objects.get_or_create(project=project, name=name, defaults={'default_enabled': True})
         # off by default, gates the LLM search term rewrite in api
         Feature.objects.get_or_create(project=project, name='enable-nlp-search', defaults={'default_enabled': False})
+        # off by default, switches api and mcp search to BGE-M3 vector similarity
+        Feature.objects.get_or_create(project=project, name='enable-vector-search', defaults={'default_enabled': False})
 
         print(f'FLAGSMITH_SERVER_SIDE_ENVIRONMENT_KEY={server_key.key}')
         print(f'VITE_FLAGSMITH_ENVIRONMENT_ID={env.api_key}')
@@ -273,7 +289,7 @@ services:
   # ASP.NET CORE API
   api:
     container_name: mytravels-api
-    image: tshepontlhokoa/mytravels-api:v1.0.15
+    image: tshepontlhokoa/mytravels-api:v1.0.16
     environment:
       OTEL_SDK_DISABLED: "true"
       ConnectionStrings__CoreDbContext: ${CORE_DB_CONTEXT}
@@ -294,6 +310,10 @@ services:
       AnthropicApiKey: ${ANTHROPIC_API_KEY}
       AnthropicModel: ${ANTHROPIC_MODEL}
       DOTNET_hostBuilder__reloadConfigOnChange: "false"
+      Embeddings__Url: http://embeddings:80
+      VectorSearch__MinSimilarity__Address: ${VECTOR_MIN_SIMILARITY_ADDRESS:-0.40}
+      VectorSearch__MinSimilarity__Tags: ${VECTOR_MIN_SIMILARITY_TAGS:-0.40}
+      VectorSearch__MinSimilarity__Description: ${VECTOR_MIN_SIMILARITY_DESCRIPTION:-0.40}
     ports:
       - 5101:5101
     depends_on:
@@ -309,7 +329,7 @@ services:
   # MESSAGING APP
   messaging:
     container_name: mytravels-messaging
-    image: tshepontlhokoa/mytravels-messaging:v1.0.18
+    image: tshepontlhokoa/mytravels-messaging:v1.0.19
     environment:
       OTEL_SDK_DISABLED: "true"
       ConnectionStrings__CoreDbContext: ${CORE_DB_CONTEXT}
@@ -329,6 +349,7 @@ services:
       Flagsmith__ApiUri: http://flagsmith:8000/api/v1/
       Flagsmith__ServerSideEnvironmentKey: ${FLAGSMITH_SERVER_SIDE_ENVIRONMENT_KEY}
       DOTNET_hostBuilder__reloadConfigOnChange: "false"
+      Embeddings__Url: http://embeddings:80
     ports:
       - 5102:5102
     depends_on:
@@ -344,7 +365,7 @@ services:
   # MCP SERVER
   mcp:
     container_name: mytravels-mcp
-    image: tshepontlhokoa/mytravels-mcp:v1.0.4
+    image: tshepontlhokoa/mytravels-mcp:v1.0.5
     environment:
       OTEL_SDK_DISABLED: "true"
       ConnectionStrings__CoreDbContext: ${CORE_DB_CONTEXT}
@@ -360,6 +381,12 @@ services:
       Solr__Url: ${SOLR_URL}
       Solr__Collection: ${SOLR_COLLECTION}
       DOTNET_hostBuilder__reloadConfigOnChange: "false"
+      Embeddings__Url: http://embeddings:80
+      VectorSearch__MinSimilarity__Address: ${VECTOR_MIN_SIMILARITY_ADDRESS:-0.40}
+      VectorSearch__MinSimilarity__Tags: ${VECTOR_MIN_SIMILARITY_TAGS:-0.40}
+      VectorSearch__MinSimilarity__Description: ${VECTOR_MIN_SIMILARITY_DESCRIPTION:-0.40}
+      Flagsmith__ApiUri: http://flagsmith:8000/api/v1/
+      Flagsmith__ServerSideEnvironmentKey: ${FLAGSMITH_SERVER_SIDE_ENVIRONMENT_KEY}
     ports:
       - 5103:5103
     depends_on:
@@ -434,4 +461,6 @@ volumes:
   web-docroot:
     driver: local
   solr-data:
+    driver: local
+  embeddings-cache:
     driver: local

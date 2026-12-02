@@ -1,7 +1,10 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Newtonsoft.Json.Linq;
 using System.Diagnostics;
 using System.Globalization;
+using mytravels.contract.Config;
+using mytravels.contract.Constants;
 using mytravels.contract.Dtos;
 using mytravels.contract.Interfaces;
 using mytravels.contract.Responses;
@@ -12,6 +15,14 @@ namespace mytravels.common.Services
     {
         // Boosts are query-time parameters, so relevance can be retuned without reindexing or a schema change.
         private const string QueryFields = "formatted_address^5 tags^3 description^1";
+
+        // Vector search weights mirror the keyword boosts above, so a match on the address counts for the most.
+        private const double AddressWeight = 5;
+        private const double TagsWeight = 3;
+        private const double DescriptionWeight = 1;
+
+        // Embedding plus the vector query share one budget. Past it the search falls back to keyword search.
+        private static readonly TimeSpan VectorBudget = TimeSpan.FromSeconds(2);
 
         // Rewritten searches target each half of the term at its own fields. The text itself is never spliced into
         // query syntax: it travels in the loc/kw parameters and is pulled in by v=$loc / v=$kw, and uf=-* stops
@@ -33,12 +44,26 @@ namespace mytravels.common.Services
         private const string BothStrategy = "both";
         private const string RelaxedStrategy = "relaxed";
 
+        // Vector strategies. "vector" embeds the raw term against all three vector fields; "vector-rewritten" embeds
+        // the location and keywords separately. "vector-fallback" is a vector search that failed or ran out of budget,
+        // answered by the keyword search instead.
+        private const string VectorStrategy = "vector";
+        private const string VectorRewrittenStrategy = "vector-rewritten";
+        private const string VectorFallbackStrategy = "vector-fallback";
+
+        // Parameter names that carry a query vector. They are redacted from the search log: a vector is 1024 floats.
+        private static readonly HashSet<string> VectorParameterNames = ["vector", "location_vector", "keyword_vector"];
+
         private readonly SolrClient _client;
+        private readonly IEmbeddingService _embeddings;
+        private readonly VectorSearchConfig _vectorConfig;
         private readonly ILogger<SolrSearchService> _logger;
 
-        public SolrSearchService(SolrClient client, ILogger<SolrSearchService> logger)
+        public SolrSearchService(SolrClient client, IEmbeddingService embeddings, IOptions<VectorSearchConfig> vectorOptions, ILogger<SolrSearchService> logger)
         {
             _client = client ?? throw new ArgumentNullException(nameof(client));
+            _embeddings = embeddings ?? throw new ArgumentNullException(nameof(embeddings));
+            _vectorConfig = vectorOptions?.Value ?? throw new ArgumentNullException(nameof(vectorOptions));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         }
 
@@ -48,9 +73,9 @@ namespace mytravels.common.Services
 
             long started = Stopwatch.GetTimestamp();
 
-            SolrQueryRun run = query.Rewrite is { } rewrite && HasContent(rewrite)
-                ? await SearchRewrittenAsync(query, rewrite, cancellationToken)
-                : await RunAsync(RawStrategy, RawTermParameters(query), cancellationToken);
+            SolrQueryRun run = query.VectorSearch && !string.IsNullOrWhiteSpace(query.Term)
+                ? await SearchByVectorAsync(query, cancellationToken)
+                : await SearchByKeywordAsync(query, cancellationToken);
 
             LogSearch(query, run, Stopwatch.GetElapsedTime(started));
 
@@ -106,6 +131,169 @@ namespace mytravels.common.Services
             return tags;
         }
 
+        private Task<SolrQueryRun> SearchByKeywordAsync(SolrSearchQuery query, CancellationToken cancellationToken) =>
+            query.Rewrite is { } rewrite && HasContent(rewrite)
+                ? SearchRewrittenAsync(query, rewrite, cancellationToken)
+                : RunAsync(RawStrategy, RawTermParameters(query), cancellationToken);
+
+        /// <summary>
+        /// Embeds the term (or the rewritten location and keywords) and runs a pure vector query. A document
+        /// matches only if a vector field clears that field's cutoff. An empty result is returned as it is: no
+        /// keyword fallback and no relaxed retry. Only a failure or an exhausted budget falls back to keyword search.
+        /// </summary>
+        private async Task<SolrQueryRun> SearchByVectorAsync(SolrSearchQuery query, CancellationToken cancellationToken)
+        {
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            budget.CancelAfter(VectorBudget);
+
+            try
+            {
+                return await RunVectorAsync(query, budget.Token);
+            }
+            catch (Exception ex) when (cancellationToken.IsCancellationRequested)
+            {
+                // The caller gave up (the search box aborts on every keystroke): not a vector failure, so no keyword
+                // fallback. Flurl wraps the cancellation in a FlurlHttpException, hence the filter on the token rather
+                // than on the exception type.
+                throw new OperationCanceledException("The search was cancelled by the caller.", ex, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Vector search failed or exceeded {BudgetMs}ms for '{Term}'; searching by keyword instead.",
+                    VectorBudget.TotalMilliseconds, query.Term);
+
+                return (await SearchByKeywordAsync(query, cancellationToken)) with { Strategy = VectorFallbackStrategy };
+            }
+        }
+
+        private async Task<SolrQueryRun> RunVectorAsync(SolrSearchQuery query, CancellationToken cancellationToken)
+        {
+            SearchTermRewrite rewrite = query.Rewrite is { } candidate && HasContent(candidate) ? candidate : null;
+
+            // Embed everything in one call. Location and keywords are separate texts so each embeds on its own.
+            var texts = new List<string>();
+            int locationIndex = -1;
+            int keywordIndex = -1;
+
+            if (rewrite is null)
+            {
+                texts.Add(query.Term.Trim());
+            }
+            else
+            {
+                if (HasLocation(rewrite))
+                {
+                    locationIndex = texts.Count;
+                    texts.Add(rewrite.Location.Trim());
+                }
+
+                if (HasKeywords(rewrite))
+                {
+                    keywordIndex = texts.Count;
+                    texts.Add(string.Join(' ', rewrite.Keywords.Where(k => !string.IsNullOrWhiteSpace(k))));
+                }
+            }
+
+            IReadOnlyList<float[]> vectors = await _embeddings.EmbedAsync(texts, cancellationToken);
+
+            var parameters = new List<KeyValuePair<string, string>>();
+            string q;
+            string detail;
+
+            if (rewrite is null)
+            {
+                // Raw term: OR across all three fields, each boosted and gated by its own cutoff.
+                AddSimilarityClause(parameters, "address", VectorFields.Address, AddressWeight, _vectorConfig.MinSimilarity.Address, "vector");
+                AddSimilarityClause(parameters, "tags", VectorFields.Tags, TagsWeight, _vectorConfig.MinSimilarity.Tags, "vector");
+                AddSimilarityClause(parameters, "description", VectorFields.Description, DescriptionWeight, _vectorConfig.MinSimilarity.Description, "vector");
+                parameters.Add(new("vector", VectorLiteral(vectors[0])));
+                q = "{!bool should=$address should=$tags should=$description}";
+                detail = $"{VectorFields.Address}, {VectorFields.Tags}, {VectorFields.Description} from term";
+            }
+            else
+            {
+                var must = new List<string>();
+
+                if (locationIndex >= 0)
+                {
+                    // Location is matched against the address only.
+                    AddSimilarityClause(parameters, "address", VectorFields.Address, AddressWeight, _vectorConfig.MinSimilarity.Address, "location_vector");
+                    parameters.Add(new("location_vector", VectorLiteral(vectors[locationIndex])));
+                    must.Add("$address");
+                }
+
+                if (keywordIndex >= 0)
+                {
+                    // Keywords are matched against the tags and the description, never the address.
+                    AddSimilarityClause(parameters, "tags", VectorFields.Tags, TagsWeight, _vectorConfig.MinSimilarity.Tags, "keyword_vector");
+                    AddSimilarityClause(parameters, "description", VectorFields.Description, DescriptionWeight, _vectorConfig.MinSimilarity.Description, "keyword_vector");
+                    parameters.Add(new("keyword_vector", VectorLiteral(vectors[keywordIndex])));
+                    parameters.Add(new("keywords", "{!bool should=$tags should=$description}"));
+                    must.Add("$keywords");
+                }
+
+                // Both halves must match, as in the keyword "both" strategy. Unlike that strategy there is no relaxed retry.
+                q = "{!bool " + string.Join(' ', must.Select(m => "must=" + m)) + "}";
+                detail = string.Join(", ", new[]
+                {
+                    locationIndex >= 0 ? $"{VectorFields.Address} from location" : null,
+                    keywordIndex >= 0 ? $"{VectorFields.Tags}, {VectorFields.Description} from keywords" : null
+                }.Where(d => d is not null));
+            }
+
+            parameters.Insert(0, new("q", q));
+            parameters.AddRange(SimilarityFieldParameters(rewrite, locationIndex >= 0, keywordIndex >= 0));
+
+            string strategy = rewrite is null ? VectorStrategy : VectorRewrittenStrategy;
+            List<KeyValuePair<string, string>> paged = WithPaging(query, parameters);
+            return await RunAsync(strategy, paged, cancellationToken, detail);
+        }
+
+        /// <summary>
+        /// One boosted similarity clause. <c>name</c> is the boosted clause (a boost of the similarity clause),
+        /// <c>name_sim</c> is the vectorSimilarity query that keeps only documents at or above the cutoff.
+        /// The query vector is referenced by name, so it appears once in the parameters and never in the query text.
+        /// <paramref name="cosineMinimum"/> is a cosine similarity, the unit the cutoffs are calibrated in. SOLR's
+        /// cosine score is shifted to (1 + cos) / 2 so it is never negative, so the cutoff is converted to that scale here.
+        /// Passing a cosine straight through would let nearly every document clear a 0.4 cutoff.
+        /// </summary>
+        private static void AddSimilarityClause(List<KeyValuePair<string, string>> parameters, string name, string field, double weight, double cosineMinimum, string vectorParameter)
+        {
+            double solrMinimum = CosineToSolrScore(cosineMinimum);
+
+            parameters.Add(new(name, "{!boost b=" + weight.ToString(CultureInfo.InvariantCulture) + " v=$" + name + "_sim}"));
+            parameters.Add(new(name + "_sim",
+                "{!vectorSimilarity f=" + field + " minReturn=" + solrMinimum.ToString("R", CultureInfo.InvariantCulture) + " v=$" + vectorParameter + "}"));
+        }
+
+        /// <summary>Maps a cosine similarity onto the score SOLR's cosine similarity function reports.</summary>
+        internal static double CosineToSolrScore(double cosine) => (1 + cosine) / 2;
+
+        /// <summary>The inverse of <see cref="CosineToSolrScore"/>, for logging per-field scores as cosines.</summary>
+        internal static double SolrScoreToCosine(double score) => 2 * score - 1;
+
+        /// <summary>
+        /// Unboosted similarity of each field, returned per document so a search can be calibrated and debugged from
+        /// the log. A document that fell below its cutoff reports 0 for that field, which is what kept it out.
+        /// </summary>
+        private static IEnumerable<KeyValuePair<string, string>> SimilarityFieldParameters(SearchTermRewrite rewrite, bool hasLocation, bool hasKeywords)
+        {
+            bool all = rewrite is null;
+            var fl = new List<string> { "*", "score" };
+
+            if (all || hasLocation) fl.Add("address_similarity:query($address_sim)");
+            if (all || hasKeywords)
+            {
+                fl.Add("tags_similarity:query($tags_sim)");
+                fl.Add("description_similarity:query($description_sim)");
+            }
+
+            yield return new("fl", string.Join(',', fl));
+        }
+
+        private static string VectorLiteral(float[] vector) =>
+            "[" + string.Join(',', vector.Select(component => component.ToString("R", CultureInfo.InvariantCulture))) + "]";
+
         private static List<KeyValuePair<string, string>> RawTermParameters(SolrSearchQuery query) =>
             WithPaging(query,
             [
@@ -140,8 +328,8 @@ namespace mytravels.common.Services
             return await RunAsync(RelaxedStrategy, RewrittenParameters(query, rewrite, requireBoth: false), cancellationToken);
         }
 
-        private async Task<SolrQueryRun> RunAsync(string strategy, List<KeyValuePair<string, string>> parameters, CancellationToken cancellationToken) =>
-            new(strategy, parameters, await _client.SelectAsync(parameters, cancellationToken));
+        private async Task<SolrQueryRun> RunAsync(string strategy, List<KeyValuePair<string, string>> parameters, CancellationToken cancellationToken, string vectorDetail = null) =>
+            new(strategy, parameters, await _client.SelectAsync(parameters, cancellationToken), vectorDetail);
 
         /// <summary>
         /// One line per search with everything an evaluation needs: the original term, whether a rewrite was asked
@@ -155,32 +343,57 @@ namespace mytravels.common.Services
             LogLevel level = string.IsNullOrWhiteSpace(query.Term) ? LogLevel.Debug : LogLevel.Information;
             if (!_logger.IsEnabled(level)) return;
 
-            SearchTermRewrite rewrite = run.Strategy == RawStrategy ? null : query.Rewrite;
+            bool vector = run.Strategy is VectorStrategy or VectorRewrittenStrategy;
+            SearchTermRewrite rewrite = run.Strategy is RawStrategy or VectorStrategy ? null : query.Rewrite;
+            long numFound = NumFound(run.Response);
+            JArray documents = run.Response["response"]?["docs"] as JArray;
 
-            string topIds = run.Response["response"]?["docs"] is JArray documents
-                ? string.Join(", ", documents.Take(LoggedResultIds).Select(document => document["poi_id"]?.ToString()))
+            string topIds = documents is null
+                ? string.Empty
+                : string.Join(", ", documents.Take(LoggedResultIds).Select(document => document["poi_id"]?.ToString()));
+
+            // Per-field similarity of the top hits, so a cutoff can be judged from the log. "-" means the field has
+            // no similarity on that document (no text, or the search did not query it).
+            string topScores = documents is null || !vector
+                ? string.Empty
+                : string.Join("; ", documents.Take(LoggedResultIds).Select(document =>
+                    $"{document["poi_id"]} score={Score(document, "score")} address={Cosine(document, "address_similarity")} " +
+                    $"tags={Cosine(document, "tags_similarity")} description={Cosine(document, "description_similarity")}"));
+
+            string thresholds = vector
+                ? $"address={Score(_vectorConfig.MinSimilarity.Address)} tags={Score(_vectorConfig.MinSimilarity.Tags)} description={Score(_vectorConfig.MinSimilarity.Description)}"
                 : string.Empty;
 
+            // An empty vector result is valid, but it has to stand out in the log from an ordinary empty keyword search.
+            string result = vector && numFound == 0 ? " NO_HITS" : string.Empty;
+
             string parameters = string.Join('&', run.Parameters.Select(parameter =>
-                $"{Uri.EscapeDataString(parameter.Key)}={Uri.EscapeDataString(parameter.Value ?? string.Empty)}"));
+                $"{Uri.EscapeDataString(parameter.Key)}={Uri.EscapeDataString(VectorParameterNames.Contains(parameter.Key) ? "redacted" : parameter.Value ?? string.Empty)}"));
 
             _logger.Log(
                 level,
                 SearchExecuted,
-                "SOLR search {Strategy} in {ElapsedMs}ms: '{Term}' rewriteRequested={RewriteRequested} location={Location} keywords=[{Keywords}] -> numFound={NumFound} topIds=[{TopIds}] params={Parameters}",
+                "SOLR search {Strategy} in {ElapsedMs}ms: '{Term}' rewriteRequested={RewriteRequested} location={Location} keywords=[{Keywords}] vectorFields=[{VectorFields}] thresholds=[{Thresholds}] -> numFound={NumFound}{Result} topIds=[{TopIds}] topScores=[{TopScores}] params={Parameters}",
                 run.Strategy,
                 (long)elapsed.TotalMilliseconds,
                 query.Term,
                 query.RewriteTerm,
                 rewrite?.Location,
                 rewrite is null ? string.Empty : string.Join(", ", rewrite.Keywords),
-                NumFound(run.Response),
+                run.VectorDetail ?? string.Empty,
+                thresholds,
+                numFound,
+                result,
                 topIds,
+                topScores,
                 parameters);
         }
 
-        /// <summary>The SOLR request whose response a search returns, kept so <see cref="LogSearch"/> can record it.</summary>
-        private sealed record SolrQueryRun(string Strategy, List<KeyValuePair<string, string>> Parameters, JObject Response);
+        /// <summary>
+        /// The SOLR request whose response a search returns, kept so <see cref="LogSearch"/> can record it.
+        /// VectorDetail names the vector fields a vector run queried (null for keyword runs).
+        /// </summary>
+        private sealed record SolrQueryRun(string Strategy, List<KeyValuePair<string, string>> Parameters, JObject Response, string VectorDetail = null);
 
         private static List<KeyValuePair<string, string>> RewrittenParameters(SolrSearchQuery query, SearchTermRewrite rewrite, bool requireBoth)
         {
@@ -230,6 +443,17 @@ namespace mytravels.common.Services
             rewrite.Keywords is { } keywords && keywords.Any(k => !string.IsNullOrWhiteSpace(k));
 
         private static long NumFound(JObject response) => response["response"]?["numFound"]?.Value<long>() ?? 0;
+
+        /// <summary>A per-field similarity from SOLR, logged as a cosine so it reads against the configured cutoffs.</summary>
+        private static string Cosine(JToken document, string field) =>
+            document[field]?.Value<double?>() is { } value
+                ? SolrScoreToCosine(value).ToString("0.000", CultureInfo.InvariantCulture)
+                : "-";
+
+        private static string Score(JToken document, string field) =>
+            document[field]?.Value<double?>() is { } value ? value.ToString("0.000", CultureInfo.InvariantCulture) : "-";
+
+        private static string Score(double value) => value.ToString("0.###", CultureInfo.InvariantCulture);
 
         /// <summary>
         /// Turns one SOLR document into one response row per tag, or a single row with a null tag when the

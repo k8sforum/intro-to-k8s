@@ -1,0 +1,69 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: embeddings
+  namespace: mytravels-default
+  labels:
+    app: embeddings
+  annotations:
+    # Not wave-ordered: the first start downloads BAAI/bge-m3 (about 2.3 GB), so the startup probe allows about
+    # 15 minutes. Apply it before api, messaging and mcp, which only need it to answer by the time they index.
+spec:
+  replicas: 1
+  # One replica holding a ReadWriteOnce model cache: replace the pod rather than run two beside it.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: embeddings
+  template:
+    metadata:
+      labels:
+        app: embeddings
+    spec:
+      containers:
+        - name: embeddings
+          # Text Embeddings Inference serving BGE-M3 (1024-dim dense vectors). cpu-1.9 is amd64; on an arm64 node use cpu-arm64-1.9.
+          image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.9
+          # max-batch-tokens 2048 caps warm-up memory: the default (16384) runs a full-length warm-up batch that OOM-kills the container on a ~12 GB Docker VM. App inputs are short and longer ones are truncated.
+          args: ["--model-id", "BAAI/bge-m3", "--max-batch-tokens", "2048"]
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 500m
+              memory: 3Gi
+            limits:
+              cpu: 2000m
+              memory: 6Gi
+          volumeMounts:
+            - name: embeddings-cache
+              mountPath: /data
+          # The model download happens before /health answers, so the startup probe carries the cold start and the
+          # liveness probe only starts once the server is up.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 80
+            periodSeconds: 15
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+      volumes:
+        - name: embeddings-cache
+          persistentVolumeClaim:
+            claimName: embeddings-cache-pvc

@@ -104,6 +104,7 @@ builder.Services.AddTransient<IImageDescriptionService, AnthropicImageDescriptio
 builder.Services.AddTransient<SolrClient>();
 builder.Services.AddTransient<ISolrSearchService, SolrSearchService>();
 builder.Services.AddTransient<ISolrIndexService, SolrIndexService>();
+builder.Services.AddTransient<IEmbeddingService, TeiEmbeddingService>();
 builder.Services.AddMemoryCache();
 // Singleton so one AnthropicClient serves every request; it caches rewrites in IMemoryCache by normalised term.
 builder.Services.AddSingleton<ISearchTermRewriter, AnthropicSearchTermRewriter>();
@@ -124,6 +125,8 @@ options =>
 
 builder.Services.Configure<ObjectStorageConfig>(builder.Configuration.GetSection("ObjectStorage"));
 builder.Services.Configure<SolrConfig>(builder.Configuration.GetSection("Solr"));
+builder.Services.Configure<EmbeddingConfig>(builder.Configuration.GetSection("Embeddings"));
+builder.Services.Configure<VectorSearchConfig>(builder.Configuration.GetSection("VectorSearch"));
 
 var flagsmithProvider = new FlagsmithProvider(
     new FlagsmithProviderConfiguration(),

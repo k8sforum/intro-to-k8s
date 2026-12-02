@@ -20,4 +20,10 @@ public class SolrSearchQuery
     /// searches the location and keywords field by field instead of matching <see cref="Term"/> across every field.
     /// </summary>
     public SearchTermRewrite Rewrite { get; set; }
+
+    /// <summary>
+    /// Set by the caller from the <c>enable-vector-search</c> flag. When true the term is embedded and matched
+    /// against the vector fields with per-field similarity cutoffs, instead of the edismax keyword query.
+    /// </summary>
+    public bool VectorSearch { get; set; }
 }

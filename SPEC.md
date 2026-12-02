@@ -71,7 +71,7 @@ An **observability stack** (OTel Collector → Prometheus/Tempo → Grafana, plu
    SOLR is written only by `messaging` and read only by `api` and `mcp`; it is a
    derived store rebuildable from PostgreSQL, never a system of record (§9).
 
-   Flagsmith (8000) is evaluated by `api` (enable-poi-search, enable-message-tracing, enable-nlp-search)
+   Flagsmith (8000) is evaluated by `api` (enable-poi-search, enable-message-tracing, enable-nlp-search, enable-vector-search) and `mcp` (enable-vector-search)
    and `messaging` (enable-image-description) via the OpenFeature .NET SDK, and by
    `web` via the OpenFeature React/web SDK - not by `mcp`. It shares the same
    PostgreSQL instance in a second database (FeatureDb), not a second container.
@@ -405,6 +405,32 @@ Both live in `mytravels.contract/Interfaces/` and are implemented in `mytravels.
 - **SOLR shape** (`SolrSearchService`): the location becomes `{!edismax qf=formatted_address^5 mm=100% uf=-* v=$loc}` and the keywords `{!edismax qf='tags^3 description^1' mm=1 uf=-* v=$kw}`. With both present the query is `{!bool must=$locq must=$kwq}`, because the map draws every hit regardless of rank; if that finds nothing it is re-run once as `should`/`should` (boosted OR). The text travels in the `loc`/`kw` parameters and is never spliced into query syntax.
 - **Telemetry**: a `search.rewrite` span on `ActivitySource("MyTravels.Search")` (added to `api`'s tracer) tagged with the outcome (`skipped`, `not_configured`, `cache_hit`, `rewritten`, `timeout`, `error`, `refused`, `empty`, `cancelled`), location, keywords and model, plus one log line per call: Debug for skips, Information for rewrites and cache hits, Warning otherwise.
 - **Search eval log**: `SolrSearchService.SearchAsync` logs one line per search under EventId `1001` (`SolrSearchExecuted`), Information when there is a term and Debug for the term-less list query: `SOLR search {Strategy} in {ElapsedMs}ms: '{Term}' rewriteRequested={RewriteRequested} location={Location} keywords=[{Keywords}] -> numFound={NumFound} topIds=[{TopIds}] params={Parameters}`. `Strategy` is `raw`, `location`, `keywords`, `both` (location AND keywords) or `relaxed` (the OR fallback after `both` found nothing). `TopIds` are the first 10 `poi_id`s, and `Parameters` are the exact `/select` parameters, URL-encoded so they replay unchanged. `raw` with `rewriteRequested=True` means the rewriter declined or failed; its own log line gives the reason.
+
+### 6.5d Vector search (`IEmbeddingService`, `enable-vector-search`)
+
+`IEmbeddingService` (`mytravels.contract/Interfaces/`) is implemented by `TeiEmbeddingService` (`mytravels.common/Services/`) as a POST to Hugging Face Text Embeddings Inference `/embed` with `normalize=true`, serving `BAAI/bge-m3`. The `embeddings` backing service (port 80 in-cluster, 8082 on the host in stage 0) is wired into every stage. Embeddings are cached in memory by a SHA-256 of the text for 30 minutes, batches of 32.
+
+SOLR schema (`SolrIndexService.Fields` and `EnsureFieldTypesAsync`): field type `mytravels_vector_1024` (`solr.DenseVectorField`, `vectorDimension` 1024, `similarityFunction` cosine), fields `address_vector`, `tags_vector`, `description_vector` (indexed, not stored). Indexing embeds `formatted_address`, the tags joined with `, ` and `description` as separate texts; an empty text gets no vector field. Embedding runs before the SOLR update, so a failure writes nothing and rethrows into `MessageSubscriberBase<T>`.
+
+Query shape (`SolrSearchService.RunVectorAsync`, POST form to `/select`), raw term:
+
+```
+q                 {!bool should=$address should=$tags should=$description}
+address           {!boost b=5 v=$address_sim}
+address_sim       {!vectorSimilarity f=address_vector minReturn=<solr(addressCos)> v=$vector}
+tags              {!boost b=3 v=$tags_sim}
+tags_sim          {!vectorSimilarity f=tags_vector minReturn=<solr(tagsCos)> v=$vector}
+description       {!boost b=1 v=$description_sim}
+description_sim   {!vectorSimilarity f=description_vector minReturn=<solr(descCos)> v=$vector}
+vector            [ ...1024 floats... ]
+fl                *,score,address_similarity:query($address_sim),tags_similarity:query($tags_sim),description_similarity:query($description_sim)
+```
+
+With a rewrite: `q` is `{!bool must=$address must=$keywords}` (either side dropped if absent), `keywords` is `{!bool should=$tags should=$description}`, the location is embedded against `location_vector` and the keywords against `keyword_vector`. `solr(c) = (1 + c) / 2`, because SOLR's cosine score is shifted that way (verified on Solr 9.10.1: a document with cosine 0.536 reports 0.768).
+
+Strategies in the `SOLR search` log line: `vector` (raw term), `vector-rewritten`, `vector-fallback` (a failure or the 2 s budget, answered by keyword search). Each vector line carries `vectorFields`, `thresholds` (cosine), `numFound` with `NO_HITS` when it is 0, and `topScores` for the top 10 (`score`, and each field's cosine, `-` when absent). Query vectors are logged as `redacted`.
+
+**Calibration (not yet run).** The shipped cutoffs are placeholders: `VectorSearch:MinSimilarity:Address` / `Tags` / `Description` = `0.40` in `api` and `mcp` appsettings, Compose (`VECTOR_MIN_SIMILARITY_*`, default `0.40`), inline on the stage 0 runbook, and in the stage 3-6 Deployments. Method: (1) set all three to `-1` so every document passes and the log shows its raw per-field cosines, (2) run a sample set in three groups: good matches (e.g. "beach photos from Cape Town" on a library that has them), near misses (same place, wrong subject; same subject, wrong place) and nonsense ("asdkjh qwe"), (3) read `topScores` from the `SOLR search vector` lines and note, per field, the cosines of the good matches and the highest cosine among the near misses and nonsense, (4) choose each field's cutoff between those two bands, with the bias towards letting good matches through, (5) restart `api` and `mcp` (a threshold change needs a restart), record the values and the sample set here. Re-run when the library grows materially.
 
 ### 6.5a `ITraceabilityService` / `IMessageAuditLogger`
 

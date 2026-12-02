@@ -17,7 +17,7 @@ spec:
     spec:
       containers:
         - name: mcp
-          image: tshepontlhokoa/mytravels-mcp:v1.0.4
+          image: tshepontlhokoa/mytravels-mcp:v1.0.5
           ports:
             - name: http
               containerPort: 5103
@@ -61,6 +61,21 @@ spec:
               value: "true"
             - name: DOTNET_hostBuilder__reloadConfigOnChange
               value: "false"
+            - name: Embeddings__Url
+              value: http://embeddings:80
+            - name: VectorSearch__MinSimilarity__Address
+              value: "0.40"
+            - name: VectorSearch__MinSimilarity__Tags
+              value: "0.40"
+            - name: VectorSearch__MinSimilarity__Description
+              value: "0.40"
+            - name: Flagsmith__ApiUri
+              value: http://flagsmith:8000/api/v1/
+            - name: Flagsmith__ServerSideEnvironmentKey
+              valueFrom:
+                secretKeyRef:
+                  name: flagsmith-keys
+                  key: FLAGSMITH_SERVER_SIDE_ENVIRONMENT_KEY
           resources:
             requests:
               cpu: 100m

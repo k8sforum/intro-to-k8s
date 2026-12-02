@@ -71,6 +71,7 @@ spec:
                   Feature.objects.get_or_create(project=project, name=name, defaults={'default_enabled': True})
               # off by default, gates the LLM search term rewrite in api
               Feature.objects.get_or_create(project=project, name='enable-nlp-search', defaults={'default_enabled': False})
+              Feature.objects.get_or_create(project=project, name='enable-vector-search', defaults={'default_enabled': False})
 
               print(f'FLAGSMITH_SERVER_SIDE_ENVIRONMENT_KEY={server_key.key}')
               print(f'VITE_FLAGSMITH_ENVIRONMENT_ID={env.api_key}')

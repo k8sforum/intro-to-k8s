@@ -45,9 +45,10 @@ namespace mytravels.api.Middleware
             {
                 await HandleServerErrorAsync(context, ex, ex.StatusCode);
             }
-            catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+            catch (Exception) when (context.RequestAborted.IsCancellationRequested)
             {
                 // The client went away; there is nobody to respond to and nothing worth logging as an error.
+                // Matched on the token, not the type: HTTP clients such as Flurl wrap the cancellation in their own exception.
             }
             catch (Exception ex)
             {

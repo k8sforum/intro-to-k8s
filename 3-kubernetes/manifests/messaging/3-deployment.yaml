@@ -21,7 +21,7 @@ spec:
           command: ['sh', '-c', 'until nc -z rabbitmq 5672; do echo waiting for rabbitmq; sleep 2; done']
       containers:
         - name: messaging
-          image: tshepontlhokoa/mytravels-messaging:v1.0.18
+          image: tshepontlhokoa/mytravels-messaging:v1.0.19
           ports:
             - name: http
               containerPort: 5102
@@ -87,6 +87,8 @@ spec:
                   key: FLAGSMITH_SERVER_SIDE_ENVIRONMENT_KEY
             - name: DOTNET_hostBuilder__reloadConfigOnChange
               value: "false"
+            - name: Embeddings__Url
+              value: http://embeddings:80
           resources:
             requests:
               cpu: 100m

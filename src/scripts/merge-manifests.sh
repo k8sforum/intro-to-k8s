@@ -11,9 +11,9 @@ set -euo pipefail
 
 images=(
     "tshepontlhokoa/mytravels-migrations:v1.0.9"
-    "tshepontlhokoa/mytravels-api:v1.0.15"
-    "tshepontlhokoa/mytravels-messaging:v1.0.18"
-    "tshepontlhokoa/mytravels-mcp:v1.0.4"
+    "tshepontlhokoa/mytravels-api:v1.0.16"
+    "tshepontlhokoa/mytravels-messaging:v1.0.19"
+    "tshepontlhokoa/mytravels-mcp:v1.0.5"
     "tshepontlhokoa/mytravels-web:v1.0.9"
 )
 

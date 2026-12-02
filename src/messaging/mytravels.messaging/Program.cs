@@ -61,10 +61,12 @@ builder.Services.AddSingleton<IConnectionFactory>(sp =>
 
 builder.Services.Configure<ObjectStorageConfig>(builder.Configuration.GetSection("ObjectStorage"));
 builder.Services.Configure<SolrConfig>(builder.Configuration.GetSection("Solr"));
+builder.Services.Configure<EmbeddingConfig>(builder.Configuration.GetSection("Embeddings"));
 
 builder.Services.AddTransient<SolrClient>();
 builder.Services.AddTransient<ISolrSearchService, SolrSearchService>();
 builder.Services.AddTransient<ISolrIndexService, SolrIndexService>();
+builder.Services.AddTransient<IEmbeddingService, TeiEmbeddingService>();
 builder.Services.AddTransient<IGeoService, ImageMetadataService>();
 builder.Services.AddTransient<IMessagePublisher, MessagePublisher>();
 builder.Services.AddTransient<IMessageAuditLogger, MessageAuditLogger>();

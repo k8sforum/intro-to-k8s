@@ -146,7 +146,7 @@ When running with `dotnet run`, configure `3-kubernetes/api/mytravels.api/appset
 ```json
 {
   "ConnectionStrings": {
-    "CoreDbContext": "Host=localhost;Port=5432;Database=CoreDb;Username=user123;Password=password123"
+    "CoreDbContext": "Host=localhost;Port=5432;Database=CoreDb;Username=user123;Password=password123;GSS Encryption Mode=Disable"
   },
   "RabbitMQ": {
     "Uri": "amqp://guest:guest@localhost:5672/"
